@@ -1,0 +1,21 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 本地会话与派工记录
+.commander-data/
+.commander-tests-*/
+.guard/
+.sessions/
+task.md
+events.jsonl
+terminal.log
+report.md
+status.json
+*.local-task.md
+*.local-resume.md
+
+# 本机配置
+.DS_Store
+.env
+.env.*

@@ -1,0 +1,5 @@
+{
+  "name": "antigravity-commander",
+  "version": "0.1.0",
+  "description": "让 Antigravity 负责沟通和验收，由 Codex 或 Claude Code 执行复杂任务。"
+}
