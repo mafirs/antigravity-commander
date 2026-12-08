@@ -166,6 +166,7 @@ class PluginCase(unittest.TestCase):
         self.fixture = Path(folder.name).resolve()
         self.env = os.environ.copy()
         for key in ("PLUGIN_ROOT", "PLUGIN_DATA", "COMMANDER_EXEMPT_PHRASES",
+                    "COMMANDER_DISABLE_PHRASES", "COMMANDER_RESUME_PHRASES",
                     "COMMANDER_ENABLE_SEARCH", "TEST_ENGINE_EVENT", "TEST_ENGINE_EXIT", "TEST_SESSION"):
             self.env.pop(key, None)
         self.env["COMMANDER_DATA_DIR"] = str(self.fixture / "data")
@@ -181,9 +182,10 @@ class PluginCase(unittest.TestCase):
 
 
 class GuardTests(PluginCase):
-    def hook(self, event="PreToolUse", message="请核查项目", tool="write_to_file", args=None, artifact=True):
+    def hook(self, event="PreToolUse", message="请核查项目", tool="write_to_file", args=None, artifact=True,
+             conversation="test/session"):
         payload = {
-            "hookEventName": event, "cwd": str(self.workspace), "conversationId": "test/session",
+            "hookEventName": event, "cwd": str(self.workspace), "conversationId": conversation,
             "artifactDirectoryPath": str(self.fixture / "会话产物"), "lastUserInput": message,
             "toolCall": {"name": tool, "args": args or {"TargetFile": "main.py"}},
         }
@@ -193,15 +195,143 @@ class GuardTests(PluginCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def assert_work_decision(self, decision, **prompt):
+        self.assertEqual(self.hook(**prompt)["decision"], decision)
+        self.assertEqual(self.hook(tool="run_command", args={"CommandLine": "python3 -m unittest"},
+                                   **prompt)["decision"], decision)
+
+    def assert_mode_message(self, message, expected):
+        result = self.hook("PreInvocation", message=message)
+        self.assertEqual(set(result), {"injectSteps"})
+        self.assertEqual(len(result["injectSteps"]), 1)
+        self.assertIn(expected, result["injectSteps"][0]["systemMessage"]["systemMessage"])
+
     def test_hook_config_contains_only_required_events(self):
         config = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
         self.assertEqual(list(config), ["antigravity-commander"])
         events = config["antigravity-commander"]
-        self.assertEqual(set(events), {"SessionStart", "PreToolUse", "Stop"})
-        handlers = events["SessionStart"] + events["PreToolUse"][0]["hooks"] + events["Stop"]
-        self.assertEqual(len(handlers), 3)
+        self.assertEqual(set(events), {"SessionStart", "PreInvocation", "PreToolUse", "Stop"})
+        handlers = events["SessionStart"] + events["PreInvocation"] + events["PreToolUse"][0]["hooks"] + events["Stop"]
+        self.assertEqual(len(handlers), 4)
         for handler in handlers:
             self.assertEqual(handler["command"], "python3 skills/gpt-worker/scripts/commander_guard.py")
+            self.assertEqual(handler["type"], "command")
+            self.assertEqual(handler["timeout"], 5)
+
+    def test_disable_phrases_inject_direct_mode(self):
+        phrases = ("不要用 codex", "不要用codex", "关闭派单", "本会话不要派单", "no codex", "disable delegation",
+                   "不要用 codex：帮我修代码", "关闭派单: 帮我修代码", "本会话不要派单\n帮我修代码",
+                   "  不要用   CoDeX。  ", "NO  CODEX!", "DISABLE DELEGATION\r\nFix it")
+        for message in phrases:
+            with self.subTest(message=message):
+                self.hook("SessionStart")
+                self.assert_mode_message(message, "本会话已进入直连模式")
+                self.assert_work_decision("ask")
+
+    def test_direct_mode_survives_stop_without_counting_tools(self):
+        self.hook(tool="view_file")
+        self.assert_mode_message("不要用 codex：帮我修代码", "本会话已进入直连模式")
+        directory = self.fixture / "data" / ".guard"
+        state, = directory.glob("*.json")
+        saved = {"direct_mode": True, "prompt": "", "count": 0}
+        self.assertEqual(json.loads(state.read_text()), saved)
+        self.assertEqual(self.hook("Stop", message="不要用 codex：帮我修代码"), {"decision": ""})
+        self.assertEqual(self.hook("PreInvocation"), {})
+        self.assert_work_decision("ask")
+        for _ in range(3):
+            self.assertEqual(self.hook(tool="view_file")["decision"], "ask")
+        self.assertEqual(self.hook("Stop"), {"decision": ""})
+        self.assertEqual(json.loads(state.read_text()), saved)
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
+        self.assert_work_decision("ask", message="继续修改项目")
+
+    def test_stop_can_switch_modes_in_turns_without_tools(self):
+        self.assertEqual(self.hook("Stop", message="关闭派单"), {"decision": ""})
+        self.assert_work_decision("ask")
+        self.assertEqual(self.hook("Stop", message="恢复派单"), {"decision": ""})
+        self.assert_work_decision("deny")
+        self.assertEqual(list((self.fixture / "data" / ".guard").glob("*.json")), [])
+
+    def test_pre_tool_can_switch_modes_without_pre_invocation(self):
+        self.assert_work_decision("ask", message="不要用codex")
+        self.assert_work_decision("ask")
+        self.assert_work_decision("deny", message="恢复派单：请排查")
+        self.assert_work_decision("deny")
+
+    def test_resume_phrases_inject_and_restore_normal_guard(self):
+        phrases = ("恢复派单", "开启派单", "resume delegation", "enable delegation", "恢复派单：请排查",
+                   "  ReSuMe   DeLeGaTiOn！ ", "开启派单\n请排查", "ENABLE DELEGATION: investigate")
+        for message in phrases:
+            with self.subTest(message=message):
+                self.assert_mode_message("关闭派单", "本会话已进入直连模式")
+                self.assert_mode_message(message, "本会话已恢复指挥官模式")
+                self.assert_work_decision("deny")
+                self.assert_work_decision("deny", message=message)
+                self.hook("Stop", message=message)
+                self.assert_work_decision("deny", message="请核查下一项")
+
+    def test_resume_phrase_keeps_two_step_budget(self):
+        self.hook(message="关闭派单")
+        for decision in ("ask", "ask", "deny"):
+            self.assertEqual(self.hook(message="恢复派单：请排查", tool="view_file")["decision"], decision)
+
+    def test_new_sessions_use_normal_guard(self):
+        self.hook("PreInvocation", message="不要用 codex")
+        self.assert_work_decision("deny", conversation="other/session")
+        self.assert_work_decision("ask")
+        self.hook("SessionStart", message="不要用 codex")
+        self.assert_work_decision("deny")
+        state, = (self.fixture / "data" / ".guard").glob("*.json")
+        self.assertEqual(json.loads(state.read_text()), {"direct_mode": False, "prompt": "", "count": 0})
+
+    def test_ordinary_questions_do_not_switch_mode(self):
+        messages = ("请解释为什么不要用 codex", "什么时候应该关闭派单", "如果恢复派单会怎样",
+                    "能不能不要用 codex 呢", "关闭派单是什么意思", "恢复派单？", "no codex please",
+                    "不要用 codex，就用你自己的能力", "关闭派单!!", "no\ncodex")
+        for decision in ("deny", "ask"):
+            if decision == "ask":
+                self.hook("PreInvocation", message="关闭派单")
+            for message in messages:
+                with self.subTest(decision=decision, message=message):
+                    self.assertEqual(self.hook("PreInvocation", message=message), {})
+                    self.assertEqual(self.hook(message=message)["decision"], decision)
+                    self.hook("Stop", message=message)
+                    self.assertEqual(self.hook()["decision"], decision)
+
+    def test_custom_mode_phrases_require_exact_matches(self):
+        self.env["COMMANDER_DISABLE_PHRASES"] = "  自己处理 ;\n keep   it local ; 重名口令 "
+        self.env["COMMANDER_RESUME_PHRASES"] = "  交还执行者 ;\n back to worker ; 重名口令 "
+        with self.subTest(mode="关闭"):
+            self.assertEqual(self.hook("PreInvocation", message="请解释自己处理"), {})
+            self.hook("Stop", message="keep it local please")
+            self.assert_work_decision("deny")
+            self.assert_mode_message("  KEEP  IT LOCAL!  ", "本会话已进入直连模式")
+            self.assert_work_decision("ask")
+        with self.subTest(mode="恢复"):
+            self.assertEqual(self.hook("PreInvocation", message="交还执行者是什么意思"), {})
+            self.hook("Stop", message="why back to worker?")
+            self.assert_work_decision("ask")
+            self.assert_mode_message("交还执行者\n请处理", "本会话已恢复指挥官模式")
+            self.assert_work_decision("deny")
+        self.assert_work_decision("ask", message="自己处理: 检查文件")
+        self.assert_work_decision("deny", message="BACK TO WORKER：检查文件")
+        self.assert_work_decision("ask", message="关闭派单")
+        self.assert_work_decision("deny", message="重名口令")
+
+    def test_single_turn_exemption_does_not_enable_direct_mode(self):
+        message = "不要派单：帮我修代码"
+        self.assertEqual(self.hook("PreInvocation", message=message), {})
+        self.assert_work_decision("ask", message=message)
+        self.hook("Stop", message=message)
+        self.assert_work_decision("deny")
+
+    def test_old_state_keeps_light_tool_budget(self):
+        self.assertEqual(self.hook(tool="view_file")["decision"], "ask")
+        state, = (self.fixture / "data" / ".guard").glob("*.json")
+        previous = json.loads(state.read_text())
+        state.write_text(json.dumps({"turn": previous["prompt"], "count": 1}))
+        self.assertEqual(self.hook(tool="view_file")["decision"], "ask")
+        self.assertEqual(self.hook(tool="view_file")["decision"], "deny")
 
     def test_precise_chinese_and_english_exemptions(self):
         for message in ("你自己改", "  你自己改：修改这个文件", "HANDLE IT YOURSELF: edit",

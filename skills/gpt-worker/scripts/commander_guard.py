@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -21,6 +22,12 @@ READ_TOOLS = {"list_dir", "read_file", "view_file", "view_file_outline"}
 HEAVY_TOOLS = {"find_by_name", "grep_search", "search_code"}
 SEARCH_TOOLS = {"search_web", "web_search"}
 EXEMPT_PHRASES = ("你自己改", "你自己查", "不要派单", "handle it yourself", "do not delegate")
+DISABLE_PHRASES = ("不要用 codex", "不要用codex", "关闭派单", "本会话不要派单", "no codex", "disable delegation")
+RESUME_PHRASES = ("恢复派单", "开启派单", "resume delegation", "enable delegation")
+MODE_MESSAGES = {
+    True: "本会话已进入直连模式。请在用户授权范围内直接使用自身工具完成后续操作，直到用户发送「恢复派单」或新开会话。",
+    False: "本会话已恢复指挥官模式。复杂任务与写操作恢复派单。",
+}
 SHELL_WORD = r"""(?:[\w./@%+=,:-]|'[^'\r\n]*'|"[^"`$\\!\r\n]*")+"""
 SIMPLE_COMMAND = re.compile(rf"{SHELL_WORD}(?:[ \t]+{SHELL_WORD})*")
 VERIFY_FLAGS = {
@@ -72,28 +79,78 @@ def user_exempt(raw):
     return any(text == phrase or text.startswith((phrase + "：", phrase + ":")) for phrase in phrases)
 
 
+def normalize_phrase(text):
+    return re.sub(r"[^\S\r\n]+", " ", text.strip()).casefold()
+
+
+def requested_mode(raw):
+    text = normalize_phrase(raw)
+    exact = text[:-1].rstrip() if text.endswith(("。", "！", "!")) else text
+    for mode, builtins, env_name in (
+        (False, RESUME_PHRASES, "COMMANDER_RESUME_PHRASES"),
+        (True, DISABLE_PHRASES, "COMMANDER_DISABLE_PHRASES"),
+    ):
+        extra = re.split(r"[\r\n;]", os.environ.get(env_name, ""))
+        phrases = (*builtins, *(normalize_phrase(word) for word in extra if word.strip()))
+        for phrase in phrases:
+            if phrase in (text, exact) or text.startswith(
+                (phrase + "：", phrase + ":", phrase + "\n", phrase + "\r\n")
+            ):
+                return mode
+    return None
+
+
 def state_paths(conversation):
     key = hashlib.blake2b(conversation.encode("utf-8"), digest_size=16).hexdigest()
     directory = data_root() / ".guard"
     return directory, directory / f"{key}.json", directory / f"{key}.lock"
 
 
-def bump_counter(conversation, user_input):
+@contextmanager
+def locked_state(conversation, *, create=False):
     directory, state, lock = state_paths(conversation)
+    if not create and not directory.is_dir():
+        yield None, {}
+        return
     private_directory(directory.parent)
     private_directory(directory)
-    turn = hashlib.blake2b(user_input.encode("utf-8"), digest_size=16).hexdigest()
     with exclusive_lock(lock):
         previous = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
-        count = previous.get("count", 0) + 1 if previous.get("turn") == turn else 1
-        atomic_text(state, json.dumps({"turn": turn, "count": count}))
-    return count
+        yield state, previous
 
 
-def clear_counter(conversation):
-    directory, state, lock = state_paths(conversation)
-    if directory.is_dir():
-        with exclusive_lock(lock):
+def save_state(state, direct_mode, prompt="", count=0):
+    atomic_text(state, json.dumps({"direct_mode": direct_mode, "prompt": prompt, "count": count}))
+
+
+def session_mode(conversation, requested=None):
+    with locked_state(conversation, create=requested is not None) as (state, previous):
+        if requested is None:
+            return previous.get("direct_mode") is True
+        if previous.get("direct_mode") is not requested:
+            save_state(state, requested)
+        return requested
+
+
+def bump_counter(conversation, user_input):
+    prompt = hashlib.blake2b(user_input.encode("utf-8"), digest_size=16).hexdigest()
+    with locked_state(conversation, create=True) as (state, previous):
+        if previous.get("direct_mode") is True:
+            return 0
+        # 旧版用 turn 字段保存提示的摘要，沿用已消耗的次数。
+        previous_prompt = previous.get("prompt", previous.get("turn"))
+        count = previous.get("count", 0) + 1 if previous_prompt == prompt else 1
+        save_state(state, False, prompt, count)
+        return count
+
+
+def reset_turn(conversation, requested=None, *, session_start=False):
+    with locked_state(conversation, create=session_start or requested is True) as (state, previous):
+        if session_start:
+            save_state(state, False)
+        elif requested is True or (requested is None and previous.get("direct_mode") is True):
+            save_state(state, True)
+        elif state is not None:
             state.unlink(missing_ok=True)
 
 
@@ -122,12 +179,11 @@ def verify_command(words):
     )
 
 
-def pre_tool(payload):
+def pre_tool(payload, conversation, user_input):
     call = payload.get("toolCall") or {}
     tool = str(call.get("name") or "").lower()
     args = call.get("args") or {}
-    user_input = str(payload.get("lastUserInput") or "")
-    if user_exempt(user_input):
+    if session_mode(conversation, requested_mode(user_input)) or user_exempt(user_input):
         return {"decision": "ask"}
 
     cwd = workspace(payload)
@@ -171,7 +227,6 @@ def pre_tool(payload):
         return {"decision": "ask"}
 
     if not reason:
-        conversation = str(payload.get("conversationId") or "default")
         if bump_counter(conversation, user_input) <= 2:
             return {"decision": "ask"}
         reason = "本轮轻量操作已超过两步。"
@@ -184,19 +239,28 @@ def main():
     try:
         payload = json.load(sys.stdin)
         event = payload.get("hookEventName")
+        conversation = str(payload.get("conversationId") or "default")
+        user_input = str(payload.get("lastUserInput") or "")
         if event == "SessionStart":
+            reset_turn(conversation, session_start=True)
             result = {"injectSteps": [{"systemMessage": {"systemMessage": start_message(payload)}}]}
+        elif event == "PreInvocation":
+            mode = requested_mode(user_input)
+            result = {}
+            if mode is not None:
+                session_mode(conversation, mode)
+                result = {"injectSteps": [{"systemMessage": {"systemMessage": MODE_MESSAGES[mode]}}]}
         elif event == "PreToolUse":
-            result = pre_tool(payload)
+            result = pre_tool(payload, conversation, user_input)
         elif event == "Stop":
-            clear_counter(str(payload.get("conversationId") or "default"))
+            reset_turn(conversation, requested_mode(user_input))
             result = {"decision": ""}
         else:
             result = {}
     except (AttributeError, ValueError, OSError, TypeError) as error:
         # 钩子故障时交还 Antigravity 自身的工具审批。
         print(f"指挥官守卫异常：{error}", file=sys.stderr)
-        result = {} if event == "SessionStart" else {"decision": "" if event == "Stop" else "ask"}
+        result = {} if event in {"SessionStart", "PreInvocation"} else {"decision": "" if event == "Stop" else "ask"}
     print(json.dumps(result, ensure_ascii=False))
 
 
