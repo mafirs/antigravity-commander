@@ -35,6 +35,11 @@ import time
 
 args = sys.argv[1:]
 event = os.environ.get("TEST_ENGINE_EVENT", "")
+if args == ["exec", "resume", "--help"]:
+    print("Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]")
+    if event != "resume-no-image":
+        print("  -i, --image <FILE>")
+    sys.exit(0)
 
 def send(message):
     print(json.dumps(message, ensure_ascii=False), flush=True)
@@ -42,36 +47,75 @@ def send(message):
 send({"type": "test.observed", "argv": args, "cwd": os.getcwd(), "stdin": sys.stdin.read()})
 session = os.environ.get("TEST_SESSION", "test-session")
 if Path(sys.argv[0]).name == "claude":
-    send({"type": "system", "subtype": "init", "session_id": session})
-    send({"type": "result", "result": "已检查 Claude 文件。"})
+    send({"type": "system", "subtype": "init", "session_id": session, "model": "示例模型"})
+    if event == "actions":
+        send({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "先从项目文件排查"},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "复现.png"}},
+            {"type": "tool_use", "name": "Grep", "input": {"pattern": "错误", "path": "src", "output_mode": "content"}},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "pwd"}},
+        ]}})
+        send({"type": "user", "message": {"content": [
+            {"type": "tool_result", "is_error": True, "content": [
+                {"type": "text", "text": "拒绝执行\nDECISION_NEEDED: 这是工具结果"},
+            ]},
+        ]}})
+    if event == "claude-decision":
+        send({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "DECISION_NEEDED: 共享数据库仍在使用，请选择"},
+        ]}})
+        time.sleep(20)
+    send({"type": "result", "result": "已检查 Claude 文件。", "num_turns": 3,
+          "usage": {"input_tokens": 11, "cache_read_input_tokens": 7, "output_tokens": 5}})
 else:
     if event != "without-session-event":
         send({"type": "thread.started", "thread_id": session})
+    def item(kind, name, **fields):
+        send({"type": f"item.{kind}", "item": {"type": name, **fields}})
+    if event == "actions":
+        send({"type": "turn.started"})
+        item("completed", "reasoning", text="先检查文件")
+        item("completed", "agent_message", text="执行说明 " + "细" * 220 + "完整尾部")
+        item("started", "command_execution", command="git diff --stat")
+        item("updated", "command_execution", aggregated_output="命令中间输出")
+        item("completed", "command_execution", exit_code=1, aggregated_output="首个错误\n\n另一个错误\n")
+        item("completed", "file_change", changes=[
+            {"kind": "add", "path": "新增.md"}, {"kind": "update", "path": "修改.md"},
+            {"kind": "delete", "path": "删除.md"},
+        ])
+        item("started", "mcp_tool_call", server="docs", tool="read")
+        item("completed", "mcp_tool_call", server="docs", tool="read", error={"message": "读取失败"})
+        item("completed", "web_search", query="排查文档")
+        send({"type": "turn.completed", "usage": {"input_tokens": 27, "cached_input_tokens": 12, "output_tokens": 9}})
     if event == "plain":
+        item("completed", "agent_message", text="正在检查缓存")
         print("DECISION_NEEDED: 缓存已存在，请选择保留或重建", flush=True)
         time.sleep(20)
     if event == "event":
-        send({"type": "item.completed", "item": {
-            "type": "command_execution", "exit_code": 0,
-            "aggregated_output": "检查结束\nDECISION_NEEDED：缓存已存在，请用户选择",
-        }})
-        time.sleep(20)
+        item("completed", "command_execution", exit_code=0,
+             aggregated_output="检查结束\nDECISION_NEEDED：缓存已存在，请用户选择")
     if event == "assistant":
-        send({"type": "item.completed", "item": {
-            "type": "agent_message", "text": "DECISION_NEEDED:",
-        }})
+        item("completed", "agent_message", text="检查有结果\nDECISION_NEEDED：缓存已存在，请用户选择")
         time.sleep(20)
     if event == "json-plain":
         send({"summary": "DECISION_NEEDED: 需要业务决定"})
-        time.sleep(20)
     if event == "typed-message":
         send({"type": "message", "text": "DECISION_NEEDED: 需要业务决定"})
         time.sleep(20)
+    if event == "no-decision":
+        text = ("DECISION_NEEDED:\nDECISION_NEEDED: 无\nDECISION_NEEDED: NONE。\nDECISION_NEEDED: 无风险。\n"
+                "**DECISION_NEEDED / 发现的风险**\n本次引用 DECISION_NEEDED: 示例\n"
+                "DECISION_NEEDED: ...\n```text\nDECISION_NEEDED: 样例信号\n```")
+        item("completed", "agent_message", text=text)
+        item("completed", "reasoning", text="DECISION_NEEDED: 核查中考虑过的选项")
     report = Path(args[args.index("-o") + 1])
     report.unlink()
     if event != "missing-report":
-        report.write_text("DECISION_NEEDED: 选项 A 或 B" if event == "report" else "已检查 Codex 文件。",
-                          encoding="utf-8")
+        receipt = {
+            "report": "DECISION_NEEDED: 选项 A 或 B",
+            "no-decision": "**DECISION_NEEDED / 发现的风险**\nDECISION_NEEDED: none",
+        }.get(event, "已检查 Codex 文件。")
+        report.write_text(receipt, encoding="utf-8")
         report.chmod(0o644)
 sys.exit(int(os.environ.get("TEST_ENGINE_EXIT", "0")))
 """
@@ -137,12 +181,14 @@ class PluginCase(unittest.TestCase):
 
 
 class GuardTests(PluginCase):
-    def hook(self, event="PreToolUse", message="请核查项目", tool="write_to_file", args=None):
+    def hook(self, event="PreToolUse", message="请核查项目", tool="write_to_file", args=None, artifact=True):
         payload = {
             "hookEventName": event, "cwd": str(self.workspace), "conversationId": "test/session",
             "artifactDirectoryPath": str(self.fixture / "会话产物"), "lastUserInput": message,
             "toolCall": {"name": tool, "args": args or {"TargetFile": "main.py"}},
         }
+        if not artifact:
+            del payload["artifactDirectoryPath"]
         result = self.invoke("commander_guard.py", prompt=json.dumps(payload))
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
@@ -225,6 +271,27 @@ class GuardTests(PluginCase):
         for _ in range(3):
             self.assertEqual(self.hook(tool="run_command", args={"CommandLine": "git diff --stat"})["decision"], "ask")
 
+    def test_no_artifact_directory_allows_only_private_task_files(self):
+        response = self.hook("SessionStart", artifact=False)
+        message = response["injectSteps"][0]["systemMessage"]["systemMessage"]
+        command = shlex.split(message.splitlines()[2])
+        task = Path(command[command.index("--task-file") + 1])
+        self.assertEqual(task, self.fixture / "data/tasks/核查.local-task.md")
+        for path in (task.parent, task.parent.parent):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+        self.assertEqual(self.hook(args={"TargetFile": str(task)}, artifact=False)["decision"], "ask")
+        self.assertEqual(self.hook(args={"TargetFile": str(task)})["decision"], "deny")
+        other = self.fixture / "临时文件.md"
+        symlink = task.parent / "链接.md"
+        symlink.symlink_to(other)
+        for path in (self.workspace / "项目.md", other, symlink, task.with_suffix(".json"),
+                     task.parent / "../外部.md", task.parent):
+            with self.subTest(path=path):
+                self.assertEqual(self.hook(args={"TargetFile": str(path)}, artifact=False)["decision"], "deny")
+        self.assertEqual(self.hook(tool="delete_file", args={"TargetFile": str(task)}, artifact=False)["decision"], "deny")
+        task.parent.chmod(0o755)
+        self.assertEqual(self.hook(args={"TargetFile": str(task)}, artifact=False)["decision"], "deny")
+
     def test_invalid_input_leaves_host_approval_in_place(self):
         response = self.invoke("commander_guard.py", prompt="{")
         self.assertEqual(response.returncode, 0)
@@ -278,6 +345,116 @@ class DispatchTests(PluginCase):
         self.assertEqual(event["stdin"], TASK)
         self.assertEqual(self.state()["status"], "completed")
         self.assertIn("[会话] test-session", result.stdout)
+
+    def test_terminal_previews_35_lines_and_keeps_full_private_log(self):
+        quote = user_quote(TASK)
+        long_task = TASK.replace(quote, "".join(f"用户原文第 {i:02d} 行\n" for i in range(1, 40)) + "\n", 1)
+        long_task = long_task.replace("\n", "\r\n")
+        task = self.task_file("长派工单.md", long_task)
+        lines = long_task.splitlines()
+        result = self.run_task("--title", "定位问题", task=task)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        output = result.stdout.splitlines()
+        start = output.index("【派工单正文】") + 1
+        self.assertEqual(output[start:start + 35], lines[:35])
+        self.assertNotIn(lines[35], result.stdout)
+        self.assertIn(f"共 {len(lines)} 行", output[start + 35])
+        for detail in ("定位问题", "引擎 codex", "模式 read-only", str(self.workspace),
+                       str(self.last_run()), str(self.last_run() / "task.md"), str(self.last_run() / "report.md")):
+            self.assertIn(detail, result.stdout)
+        log = self.last_run() / "terminal.log"
+        self.assertIn(long_task.encode(), log.read_bytes())
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+
+        quiet = self.run_task("--quiet-task", "--resume", "test-session", task=task)
+        self.assertEqual(quiet.returncode, 0, quiet.stderr + quiet.stdout)
+        self.assertIn("[续跑会话] test-session", quiet.stdout)
+        self.assertNotIn("【派工单正文】", quiet.stdout)
+        self.assertNotIn(lines[1], quiet.stdout)
+        self.assertIn(long_task.encode(), (self.last_run() / "terminal.log").read_bytes())
+
+    def test_codex_realtime_actions_with_complete_private_details(self):
+        result = self.run_task(env={**self.env, "TEST_ENGINE_EVENT": "actions"})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        for rendered in (
+            "[推理] 先检查文件", "[说明] 执行说明", "[命令] git diff --stat",
+            "[命令结果] 退出码 1｜输出 3 行｜首行 首个错误", "[改文件] 新增 新增.md",
+            "[改文件] 修改 修改.md", "[改文件] 删除 删除.md", "[MCP 工具] docs.read",
+            "[MCP 工具失败] docs.read", "读取失败", "[联网] 排查文档",
+            "[完成] token 输入 27，缓存命中 12，输出 9",
+        ):
+            with self.subTest(rendered=rendered):
+                self.assertIn(rendered, result.stdout)
+        self.assertEqual(result.stdout.count("[命令结果]"), 1)
+        self.assertNotIn("完整尾部", result.stdout)
+        self.assertIn("完整尾部", (self.last_run() / "terminal.log").read_text())
+        self.assertIn("另一个错误", (self.last_run() / "events.jsonl").read_text())
+
+    def test_claude_realtime_actions_show_model_tool_input_errors_and_usage(self):
+        result = self.run_task("--engine", "claude", env={**self.env, "TEST_ENGINE_EVENT": "actions"})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        for rendered in (
+            "[模型] 示例模型", "[说明] 先从项目文件排查", "[工具] Read｜文件 复现.png",
+            "[工具] Grep｜目录 src｜匹配模式 错误｜输出模式 content", "[工具] Bash｜命令 pwd",
+            "[工具失败] 拒绝执行", "[完成] 轮数 3｜token 输入 11，缓存命中 7，输出 5",
+        ):
+            with self.subTest(rendered=rendered):
+                self.assertIn(rendered, result.stdout)
+        self.assertEqual(self.state()["status"], "completed")
+
+    def test_codex_dispatch_and_resume_accept_multiple_images(self):
+        images = [self.task_file("截图 一.png", "示例"), self.task_file("截图二.png", "示例")]
+        result = self.run_task("--image", images[0].relative_to(ROOT), "--image", images[1])
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        expected = ["-i", str(images[0]), "-i", str(images[1]), "--", "-"]
+        self.assertEqual(self.observed()["argv"][-len(expected):], expected)
+        self.assertEqual(self.observed()["stdin"], TASK)
+
+        result = self.run_task("--resume", "test-session", "--image", images[0], "--image", images[1], task=RESUME_EXAMPLE)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.observed()["argv"][-len(expected):], expected)
+        self.assertEqual(self.observed()["stdin"], RESUMED)
+
+    def test_codex_resume_reports_when_cli_cannot_attach_images(self):
+        image = self.task_file("截图.png", "示例")
+        result = self.run_task("--resume", "test-session", "--image", image, task=RESUME_EXAMPLE,
+                               env={**self.env, "TEST_ENGINE_EVENT": "resume-no-image"})
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("续跑不支持 --image", result.stderr)
+        self.assertEqual(self.runs(), [])
+
+    def test_image_must_exist_and_be_a_readable_regular_file(self):
+        fifo = self.fixture / "管道.png"
+        os.mkfifo(fifo)
+        for path in (self.fixture / "不存在.png", self.workspace, fifo):
+            with self.subTest(path=path):
+                result = self.run_task("--image", path)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("--image 必须指向存在的常规文件", result.stderr)
+        if os.geteuid() != 0:
+            unreadable = self.task_file("不可读.png", "示例")
+            unreadable.chmod(0o000)
+            result = self.run_task("--image", unreadable)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("无法读取 --image 文件", result.stderr)
+        self.assertEqual(self.runs(), [])
+
+    def test_claude_attaches_paths_without_editing_the_task(self):
+        images = [self.task_file("工作 目录/截图 一.png", "示例"), self.task_file("工作 目录/截图二.png", "示例")]
+        result = self.run_task("--engine", "claude", "--image", images[0], "--image", images[1])
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        observed = self.observed()
+        self.assertIn("--tools=Read,Glob,Grep", observed["argv"])
+        self.assertNotIn("-i", observed["argv"])
+        self.assertTrue(observed["stdin"].startswith(TASK))
+        appendix = observed["stdin"][len(TASK):]
+        self.assertIn("Read", appendix)
+        for image in images:
+            self.assertIn(str(image), appendix)
+        self.assertEqual((self.last_run() / "task.md").read_bytes(), EXAMPLE.read_bytes())
+        result = self.run_task("--engine", "claude", "--image", self.task_file("目录外.png", "示例"))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("Read 只能读取工作目录内", result.stderr)
 
     def test_search_is_an_explicit_opt_in(self):
         result = self.run_task("--search")
@@ -423,10 +600,11 @@ class DispatchTests(PluginCase):
         self.assertEqual(self.runs(), [])
 
     def test_decision_marker_stops_stream_and_returns_structured_status(self):
-        for scenario in ("plain", "event", "assistant", "json-plain", "typed-message", "report"):
+        for scenario in ("plain", "assistant", "typed-message", "report", "claude-decision"):
             with self.subTest(scenario=scenario):
                 env = {**self.env, "TEST_ENGINE_EVENT": scenario}
-                result = self.run_task(env=env)
+                engine = "claude" if scenario == "claude-decision" else "codex"
+                result = self.run_task("--engine", engine, env=env)
                 self.assertEqual(result.returncode, 42, result.stderr + result.stdout)
                 self.assertIn("DECISION_NEEDED:", result.stdout)
                 state = self.state()
@@ -434,7 +612,18 @@ class DispatchTests(PluginCase):
                 self.assertEqual(state["exit_code"], 42)
                 self.assertTrue(state["decision"])
                 self.assertEqual(state["session_id"], "test-session")
-                self.assertTrue((self.last_run() / "report.md").read_text(encoding="utf-8"))
+                receipt = (self.last_run() / "report.md").read_text(encoding="utf-8")
+                self.assertIn(state["decision"], receipt)
+
+    def test_decision_examples_and_command_output_do_not_stop_dispatch(self):
+        for scenario in ("no-decision", "event", "json-plain"):
+            with self.subTest(scenario=scenario):
+                env = {**self.env, "TEST_ENGINE_EVENT": scenario}
+                result = self.run_task(env=env)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertNotIn("[业务分叉]", result.stdout)
+                self.assertEqual(self.state()["status"], "completed")
+                self.assertIsNone(self.state()["decision"])
 
     def test_missing_receipt_is_created_with_private_permissions(self):
         result = self.run_task(env={**self.env, "TEST_ENGINE_EVENT": "missing-report"})

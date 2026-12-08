@@ -41,10 +41,15 @@ def workspace(payload):
     return Path(payload.get("cwd") or (directories[0] if directories else Path.cwd())).resolve()
 
 
+def private_task_directory():
+    return private_directory(private_directory(data_root()) / "tasks")
+
+
 def start_message(payload):
     cwd = workspace(payload)
     artifact_dir = payload.get("artifactDirectoryPath")
-    task_dir = Path(artifact_dir).resolve() if artifact_dir else cwd
+    task_dir = Path(artifact_dir).resolve() if artifact_dir else private_task_directory()
+    location = "当前会话的产物目录" if artifact_dir else "插件的私有 tasks 目录"
     example = shlex.join([
         "python3", str(dispatch_path()), "--mode", "read-only", "--cwd", str(cwd),
         "--title", "只读核查", "--task-file", str(task_dir / "核查.local-task.md"),
@@ -53,7 +58,7 @@ def start_message(payload):
     return (
         "指挥官模式已启动。轻量查询可直接处理。项目修改、测试、构建和多步排查通过 gpt-worker 派单。"
         "派单前逐字记录用户原话，遇业务分叉时交由用户决定，收到回执后独立核验。\n"
-        "先在当前会话的产物目录创建六段派工单，再运行下面的命令。"
+        f"先在{location}创建六段派工单，再运行下面的命令。"
         "用户已授权项目写入时，将模式改为 workspace-write。\n"
         f"{example}\n"
         "续跑用 --resume 加原会话 ID。Codex 实时搜索须使用 --search 显式开启。"
@@ -95,7 +100,7 @@ def clear_counter(conversation):
 def tool_path(args, cwd):
     for key in ("AbsolutePath", "TargetFile", "Path", "file_path", "path", "DirectoryPath"):
         if isinstance(value := args.get(key), str) and value:
-            return (cwd / Path(value).expanduser()).resolve()
+            return cwd / Path(value).expanduser()
     return None
 
 
@@ -129,9 +134,19 @@ def pre_tool(payload):
     artifact_dir = payload.get("artifactDirectoryPath")
     artifact = Path(artifact_dir).resolve() if artifact_dir else None
     if tool in WRITE_TOOLS | READ_TOOLS:
-        target = tool_path(args, cwd)
+        path = tool_path(args, cwd)
+        target = path.resolve() if path else None
         if target and artifact and target.is_relative_to(artifact) and not cwd.is_relative_to(artifact):
             return {"decision": "ask"}
+        if path and not artifact and tool != "delete_file":
+            task_dir = data_root() / "tasks"
+            if (path.parent == task_dir and path.suffix == ".md" and target == path
+                    and not cwd.is_relative_to(task_dir)):
+                try:
+                    private_task_directory()
+                except OSError as error:
+                    return {"decision": "deny", "reason": str(error)}
+                return {"decision": "ask"}
         if tool in WRITE_TOOLS:
             reason = "项目或业务文件的修改需要派单。"
         elif target and (target == dispatch_path().parents[1] / "SKILL.md" or target.is_relative_to(data_root() / "runs")):

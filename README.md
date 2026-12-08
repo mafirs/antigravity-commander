@@ -29,7 +29,7 @@ agy plugin install "https://github.com/mafirs/antigravity-commander"
 
 ## 派发任务
 
-按照 [六段派工单规约](skills/gpt-worker/SKILL.md) 编写任务。指挥官可用宿主的会话产物目录保存各自的派工单。第 0 段保留用户原话，执行范围和技术说明写在后续段。以下命令从仓库根目录运行自带的示例。
+按照 [六段派工单规约](skills/gpt-worker/SKILL.md) 编写任务。派工单保存在宿主的会话产物目录。宿主未提供该目录时，使用启动提示里的私有 `tasks/` 目录。第 0 段保留用户原话，执行范围和技术说明写在后续段。以下命令从仓库根目录运行自带的示例。
 
 ```bash
 python3 skills/gpt-worker/scripts/dispatch.py \
@@ -41,11 +41,22 @@ python3 skills/gpt-worker/scripts/dispatch.py \
 
 Claude Code 用 `--engine claude` 选择。只读仅提供文件查看与检索工具，工作区写入另提供编辑和写入工具。Claude Code 的工具权限不同于 Codex 的操作系统沙箱。需要跑终端命令、测试或使用 Codex 实时搜索时，选择 Codex。
 
+派单时可重复使用 `--image <路径>` 附带多张截图。路径须指向可读的常规文件。Codex 直接附图，续跑时会检查当前 CLI 是否支持附图，旧版本会提示升级。Claude 将路径附在发给引擎的提示末尾，由 `Read` 查看工作目录内的截图。原始派工单保持原样。
+
+```bash
+python3 skills/gpt-worker/scripts/dispatch.py \
+  --cwd "$PWD" --mode read-only --title "排查截图里的报错" \
+  --task-file examples/read-only-audit.md \
+  --image "$PWD/截图一.png" --image "$PWD/截图二.png"
+```
+
 `--extra-arg=选项` 只接受固定白名单。Codex 可传 `--strict-config`，Claude Code 可传 `--disable-slash-commands` 和 `--no-chrome`。沙箱、审批、工作目录和底层任意配置参数由调度器控制。
 
 ## 业务分叉与续跑
 
 若执行中发现任务外的业务选择或不可逆影响，执行者立即停止写入，另起一行以 `DECISION_NEEDED:` 报告事实和选项。调度器检测到标记后停止引擎进程，保留回执与 `status.json`，返回专用退出码 `42`。如果引擎只在最终回执里给出标记，调度器在读取回执后也返回 `42`。
+
+遇到“删 A、保 B”时，执行者须先核实 B 对共享资源的实际读写情况。因权限或沙箱限制改由宿主接手时也须先查。确认 B 无依赖后才动手，发现冲突立即用业务分叉标记写明影响并交用户决定。
 
 用户作出决定后，将新原话追加到第 0 段末尾，原有字符和空行一并保留，再更新其他段的执行要求。用日志里的实际 ID 替换下方参数。引擎、日志目录和工作目录沿用首单。
 
@@ -65,8 +76,9 @@ python3 skills/gpt-worker/scripts/dispatch.py \
 
 ## 日志与权限
 
+- 首屏显示标题、引擎、模式、工作目录、续跑会话 ID（如有）、运行目录、回执路径及派工单正文前 35 行。`--quiet-task` 隐藏终端正文预览。`terminal.log` 始终保留正文全文及中文动作明细，`events.jsonl` 保留原始引擎输出。
 - 派工单正文发送给所选引擎。执行前先确认正文和执行者能读取的内容适合交给该引擎。调度器同时在本机保留任务原文、引擎事件、终端日志和回执，这些文件可能含工作区路径或业务数据。
-- 默认数据目录依次取 `PLUGIN_DATA`、`COMMANDER_DATA_DIR` 或 `~/.local/state/antigravity-commander`。守卫状态在 `.guard/`，日志在 `runs/`。可用 `--log-dir` 指定私有日志目录。已有目标目录需由当前用户拥有，权限为 `0700`。
+- 默认数据目录依次取 `PLUGIN_DATA`、`COMMANDER_DATA_DIR` 或 `~/.local/state/antigravity-commander`。守卫状态在 `.guard/`，日志在 `runs/`，无会话产物目录时派工单写到 `tasks/`。可用 `--log-dir` 指定私有日志目录。已有目标目录需由当前用户拥有，权限为 `0700`。
 - 每次运行生成带微秒时间戳与随机后缀的独立目录，目录权限为 `0700`。其中的 `task.md`、`events.jsonl`、`terminal.log`、`report.md` 和 `status.json` 权限为 `0600`。即使执行引擎用 `read-only`，外层调度器也会写入这些本地文件。
 - 守卫用于分配工作和保护主模型额度。Antigravity 将同一事件上的多个钩子合并并按顺序执行。钩子异常或超时时，宿主会继续执行正常审批流程，本守卫默认放行。操作权限还取决于宿主设置、执行引擎和本机策略。
 
